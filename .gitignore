@@ -1,0 +1,6 @@
+# Build artifacts
+/build/
+*.dSYM/
+
+# macOS cruft
+.DS_Store

@@ -1,0 +1,5 @@
+{
+  "_comment": "Copy this to ~/.claude/claude-top-quota.json and fill in your plan limits to see % used in the menu bar. Values are token counts. Leave either at 0 to disable that percentage.",
+  "fiveHourLimit": 0,
+  "weekLimit": 0
+}

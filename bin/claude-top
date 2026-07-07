@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+'use strict';
+const { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } = require('node:fs');
+const { join, basename } = require('node:path');
+const { homedir } = require('node:os');
+
+const H = homedir();
+const SES = join(H, '.claude/sessions');
+const TASKS = join(H, '.claude/tasks');
+const PROJECTS = join(H, '.claude/projects');
+const USAGE_CACHE = join(H, '.claude/claude-top-usage.json');
+const TAIL_BYTES = 256 * 1024;
+const ONESHOT = process.argv.includes('--once');
+
+const minuteOf = (ts) => Math.floor(ts / 60_000);
+const hourOf = (ts) => Math.floor(ts / 3_600_000);
+const bucketWeight = (b) => (b.input || 0) + (b.output || 0) + (b.cache_creation || 0);
+
+const readUsage = () => {
+  try { return JSON.parse(readFileSync(USAGE_CACHE, 'utf8')); } catch { return null; }
+};
+
+const bucketArray = (map, fromKey, toKey) => {
+  const out = new Array(toKey - fromKey + 1).fill(0);
+  for (let k = fromKey; k <= toKey; k++) {
+    const b = map[k];
+    if (b) out[k - fromKey] = bucketWeight(b);
+  }
+  return out;
+};
+
+const sparkline = (values, width) => {
+  const CHARS = ['▁','▂','▃','▄','▅','▆','▇','█'];
+  if (!values.length) return '';
+  const step = values.length / width;
+  const samples = [];
+  for (let i = 0; i < width; i++) {
+    const from = Math.floor(i * step);
+    const to = Math.min(values.length, Math.floor((i + 1) * step));
+    let s = 0;
+    for (let j = from; j < to; j++) s += values[j];
+    samples.push(s / Math.max(1, to - from));
+  }
+  const max = Math.max(...samples, 1);
+  return samples.map((v) => {
+    if (v <= 0) return CHARS[0];
+    const idx = Math.min(CHARS.length - 1, Math.round((v / max) * (CHARS.length - 1)));
+    return CHARS[idx];
+  }).join('');
+};
+
+const fmtTok = (n) => {
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+  return String(Math.round(n));
+};
+
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+const fmtAge = (ms) => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s/60)}m`;
+  return `${Math.floor(s/3600)}h`;
+};
+
+const currentTodo = (sessionId) => {
+  const dir = join(TASKS, sessionId);
+  try {
+    const files = readdirSync(dir).filter(f => /^\d+\.json$/.test(f))
+      .sort((a,b) => parseInt(a) - parseInt(b));
+    let last = null;
+    for (const f of files) {
+      const t = JSON.parse(readFileSync(join(dir, f), 'utf8'));
+      last = t;
+      if (t.status === 'in_progress') return { text: t.activeForm || t.subject, state: 'active' };
+    }
+    if (last) return { text: last.subject, state: last.status };
+  } catch {}
+  return { text: '—', state: null };
+};
+
+const escapeCwd = (cwd) => cwd.replace(/[./]/g, '-');
+
+const lastToolCall = (sessionId, cwd) => {
+  if (!cwd) return null;
+  const path = join(PROJECTS, escapeCwd(cwd), `${sessionId}.jsonl`);
+  let fd;
+  try {
+    const size = statSync(path).size;
+    const chunk = Math.min(size, TAIL_BYTES);
+    const buf = Buffer.alloc(chunk);
+    fd = openSync(path, 'r');
+    readSync(fd, buf, 0, chunk, size - chunk);
+    const lines = buf.toString('utf8').split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line || !line.includes('"tool_use"')) continue;
+      let rec; try { rec = JSON.parse(line); } catch { continue; }
+      if (rec.type !== 'assistant') continue;
+      const parts = (rec.message && rec.message.content) || [];
+      for (let j = parts.length - 1; j >= 0; j--) {
+        const p = parts[j];
+        if (p && p.type === 'tool_use') {
+          const inp = p.input || {};
+          const hint = inp.file_path || inp.path || inp.command || inp.pattern || inp.url ||
+            (typeof Object.values(inp)[0] === 'string' ? Object.values(inp)[0] : '');
+          const ts = rec.timestamp ? Date.parse(rec.timestamp) : null;
+          const rawName = String(p.name || '');
+          const name = rawName.replace(/^mcp__.*?__/, 'mcp:');
+          return { name, hint: String(hint || '').slice(0, 50), ts, isMcp: rawName.startsWith('mcp__') };
+        }
+      }
+    }
+  } catch {}
+  finally { if (fd !== undefined) try { closeSync(fd); } catch {} }
+  return null;
+};
+
+const ansi = {
+  dim: (s) => `\x1b[2m${s}\x1b[0m`,
+  bold: (s) => `\x1b[1m${s}\x1b[0m`,
+  green: (s) => `\x1b[32m${s}\x1b[0m`,
+  yellow: (s) => `\x1b[33m${s}\x1b[0m`,
+  gray: (s) => `\x1b[90m${s}\x1b[0m`,
+  cyan: (s) => `\x1b[36m${s}\x1b[0m`,
+};
+
+const visLen = (s) => s.replace(/\x1b\[[0-9;]*m/g, '').length;
+const pad = (s, n) => s + ' '.repeat(Math.max(0, n - visLen(s)));
+
+const render = () => {
+  const now = Date.now();
+  let sessions = [];
+  try {
+    sessions = readdirSync(SES)
+      .filter(f => f.endsWith('.json'))
+      .map(f => { try { return JSON.parse(readFileSync(join(SES, f), 'utf8')); } catch { return null; } })
+      .filter(Boolean)
+      .filter(s => s.pid && pidAlive(s.pid))
+      .sort((a,b) => (b.updatedAt||0) - (a.updatedAt||0));
+  } catch {}
+
+  if (!ONESHOT) process.stdout.write('\x1b[2J\x1b[H');
+  console.log(ansi.bold(`claude · ${sessions.length} active · ${new Date().toLocaleTimeString()}`));
+
+  const usage = readUsage();
+  if (usage) {
+    const nm = minuteOf(now); const nh = hourOf(now);
+    const min5h = bucketArray(usage.minute || {}, nm - 299, nm);
+    const hour7d = bucketArray(usage.hour || {}, nh - 167, nh);
+    const t5h = min5h.reduce((a,b)=>a+b,0);
+    const t7d = hour7d.reduce((a,b)=>a+b,0);
+    const currentSum = min5h.slice(-5,-1).reduce((a,b)=>a+b,0) / 4;   // last 4 completed min
+    const baselineSum = min5h.slice(-60,-6).reduce((a,b)=>a+b,0) / 54;
+    const ratio = baselineSum > 0 ? currentSum / baselineSum : 0;
+    const spikeMark = (ratio >= 1.8 && baselineSum >= 5000)
+      ? ansi.yellow(` ↑ ${ratio.toFixed(1)}× spike`)
+      : (ratio >= 1.3 && baselineSum > 0 ? ansi.dim(` ↑ ${ratio.toFixed(1)}×`) : '');
+    console.log(ansi.dim('5h  ') + ansi.cyan(sparkline(min5h, 30)) + ansi.dim(`  ${fmtTok(t5h/5)} tok/hr`) + spikeMark);
+    console.log(ansi.dim('7d  ') + ansi.cyan(sparkline(hour7d, 30)) + ansi.dim(`  ${fmtTok(t7d/7)} tok/day`));
+  }
+
+  console.log(ansi.dim(pad('PID',7) + pad('STATUS',8) + pad('AGE',6) + pad('CWD',22) + pad('TOOL',22) + 'NOW'));
+  for (const s of sessions) {
+    const busy = s.status === 'busy';
+    const st = busy ? ansi.yellow('● busy') : ansi.green('○ idle');
+    const age = fmtAge(now - (s.updatedAt || s.startedAt || now));
+    const cwd = basename(s.cwd || '?').slice(0, 20);
+    const todo = currentTodo(s.sessionId);
+    const now2 = todo.state === 'active' ? ansi.cyan(todo.text) : ansi.gray(todo.text);
+    const tc = lastToolCall(s.sessionId, s.cwd);
+    let toolStr = ansi.dim('—');
+    if (tc) {
+      const name = tc.name.slice(0, 18);
+      const hint = !tc.isMcp && tc.hint ? ' ' + tc.hint.slice(0, 12) : '';
+      const raw = (name + hint).slice(0, 20);
+      const fresh = busy && tc.ts && (now - tc.ts) < 15000;
+      toolStr = fresh ? ansi.yellow(raw) : ansi.dim(raw);
+    }
+    console.log(pad(String(s.pid),7) + pad(st,8) + pad(age,6) + pad(cwd,22) + pad(toolStr, 22) + now2.slice(0, 60));
+  }
+};
+
+render();
+if (!ONESHOT) setInterval(render, 1000);
